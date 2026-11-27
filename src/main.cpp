@@ -4,22 +4,24 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 //servos
-#define direito 15
+#define direito 13
 #define esquerdo 14
 //sensores de proximidade
-//direito
-#define trigdir 2
-#define echodir 4
-//esquerdo
-#define trigesq 13
-#define eshoesq 12
-//frente
-#define trifront 32
-#define echofront 21
+#define trigfront 32  
+#define echofront 35
 //atras
-#define trigback 27
-#define echoback 16
-
+#define trigback 25
+#define echoback 26
+//tela lcd
+#define lcdsda 19
+#define lcdscl 18
+//led rgb 
+#define red 21
+#define green 27
+#define blue 15
+//mpu 6050
+#define mpuscl 23
+#define mpusda 22
 //wifi: configuracoes ficam em include/rede.h (copie de include/rede.exemplo.h)
 #if __has_include("rede.h")
 #include "rede.h"
@@ -32,8 +34,10 @@
 #define PARADO 90
 #define VELOCIDADE 90 //0 a 90
 
-//todo movimento para sozinho depois de um tempo
-#define DURACAO_PADRAO 1000 //tempo de cada movimento quando nao e informado (ms)
+//controle pelo teclado (WASD): cada letra move o robo por TEMPO_TECLA ms e ele para sozinho
+//segurando a tecla, a repeticao automatica do teclado renova o tempo e o robo continua andando
+#define TEMPO_TECLA 600 //cobre a pausa antes da repeticao automatica comecar (ms)
+#define DURACAO_PADRAO TEMPO_TECLA
 #define DURACAO_MAXIMA 5000 //nenhum movimento passa deste tempo (ms)
 
 Servo servoDireito;
@@ -128,6 +132,44 @@ void direita(unsigned long duracao = DURACAO_PADRAO) {
   mover(VELOCIDADE, VELOCIDADE, duracao);
 }
 
+//le o teclado pelo serial. so vale UMA letra por vez: w, a, s, d (move), x ou espaco (para)
+//qualquer outra coisa (varias letras de uma vez, numeros, texto colado) e descartada sem mover o robo
+//segurando a tecla, o teclado repete a letra sozinho e o robo continua andando
+void lerTeclado() {
+  if (!Serial.available()) return;
+  delay(5); //espera chegar tudo que foi enviado junto, para detectar mais de uma letra
+
+  int quantidade = 0;
+  char tecla = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r' || c == '\n') continue; //Enter nao conta
+    quantidade++;
+    tecla = tolower(c);
+  }
+  if (quantidade == 0) return;
+  if (quantidade > 1) {
+    Serial.println("entrada ignorada: envie uma letra por vez (w, a, s, d ou x)");
+    return;
+  }
+
+  //so avisa no serial quando muda de direcao, para nao encher a tela com a repeticao da tecla
+  static char ultimaTecla = 0;
+  bool novo = tecla != ultimaTecla || !emMovimento;
+  switch (tecla) {
+    case 'w': frente();   if (novo) Serial.println("frente");   break;
+    case 's': atras();    if (novo) Serial.println("atras");    break;
+    case 'a': esquerda(); if (novo) Serial.println("esquerda"); break;
+    case 'd': direita();  if (novo) Serial.println("direita");  break;
+    case 'x':
+    case ' ': parar();    Serial.println("parado");             break;
+    default:
+      Serial.println("comando invalido: use w, a, s, d ou x");
+      return;
+  }
+  ultimaTecla = tecla;
+}
+
 void setup() {
   Serial.begin(115200);
 
@@ -137,38 +179,19 @@ void setup() {
   servoEsquerdo.attach(esquerdo, 500, 2400);
   parar();
 
-  pinMode(trigdir, OUTPUT);
-  pinMode(echodir, INPUT);
-  pinMode(trigesq, OUTPUT);
-  pinMode(eshoesq, INPUT);
-  pinMode(trifront, OUTPUT);
+  pinMode(trigfront, OUTPUT);
   pinMode(echofront, INPUT);
   pinMode(trigback, OUTPUT);
   pinMode(echoback, INPUT);
 
   conectarWifi();
 
-  Serial.setTimeout(50);
-  Serial.println("Comandos pelo monitor serial: w = frente, s = atras, a = esquerda, d = direita, x = parar");
-  Serial.println("Tempo opcional em ms depois da letra, ex: w2000 (maximo 5000)");
+  Serial.println("Controle pelo teclado, uma letra por vez: W = frente, S = atras, A = esquerda, D = direita, X = parar");
+  Serial.println("Segure a tecla para continuar andando; solte e o robo para sozinho. Mais de uma letra junta e ignorado");
 }
 
 void loop() {
   verificarWifi();
   verificarMovimento();
-
-  if (Serial.available()) {
-    char comando = Serial.read();
-    unsigned long duracao = DURACAO_PADRAO;
-    if (isDigit(Serial.peek())) {
-      duracao = Serial.parseInt();
-    }
-    switch (comando) {
-      case 'w': frente(duracao);   Serial.println("frente");   break;
-      case 's': atras(duracao);    Serial.println("atras");    break;
-      case 'a': esquerda(duracao); Serial.println("esquerda"); break;
-      case 'd': direita(duracao);  Serial.println("direita");  break;
-      case 'x': parar();           Serial.println("parado");   break;
-    }
-  }
+  lerTeclado();
 }
