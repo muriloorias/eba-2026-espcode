@@ -16,3 +16,10 @@
 
 #define WIFI_TIMEOUT 15000   //tempo maximo tentando conectar (ms)
 #define WIFI_RECONEXAO 10000 //intervalo entre tentativas de reconexao (ms)
+
+//PC que roda o camera.py (repositorio camera-eba). O ESP32 le as respostas em
+//http://CAMERA_HOST:CAMERA_PORTA/resposta/ultima e mostra no LCD.
+//Use o IP do PC na mesma rede do ESP32 (no Windows: ipconfig, "Endereco IPv4")
+//e libere a porta 7050 no firewall do Windows.
+#define CAMERA_HOST "192.168.0.100"
+#define CAMERA_PORTA 7050 //igual ao PORTA_RESPOSTAS do camera.py
