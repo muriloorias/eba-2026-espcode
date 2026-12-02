@@ -4,7 +4,7 @@
 #include <ArduinoJson.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
-#include <vector>
+#include "resposta_lcd.h" //leitura do JSON e quebra de linhas sem estourar a memoria
 //tela lcd
 #define lcdsda 19
 #define lcdscl 18
@@ -25,21 +25,24 @@
 #define LCD_COLUNAS 16
 #define LCD_LINHAS 2
 #define TEMPO_PAGINA 2500 //resposta maior que a tela e mostrada em partes, cada uma por este tempo (ms)
-#define MAX_LINHAS_RESPOSTA 60 //respostas maiores que isso sao cortadas
+//respostas maiores que RESPOSTA_MAX_CHARS (include/resposta_lcd.h) sao cortadas com "..."
 
 unsigned long ultimaTentativaWifi = 0;
 bool wifiConectado = false;
 
 //LCD: o endereco I2C muda de modulo para modulo, entao e descoberto no setup
 LiquidCrystal_I2C *lcd = nullptr;
-std::vector<String> linhasResposta; //resposta atual ja quebrada em linhas do tamanho da tela
-size_t paginaAtual = 0;
+size_t paginaInicio = 0;  //posicao no texto da primeira linha mostrada
+size_t proximaPagina = 0; //posicao da pagina seguinte (0 = volta ao comeco)
 unsigned long ultimaTrocaPagina = 0;
 
 //a consulta ao servidor roda numa tarefa separada para nao travar o loop (e a parada dos servos)
-//ela entrega a resposta nova por estas variaveis, protegidas pela trava
+//as respostas ficam em buffers de tamanho fixo (sem String do JSON inteiro), para nao estourar a memoria
 SemaphoreHandle_t travaResposta;
-String respostaRecebida;
+Resposta recebida;      //preenchida pela tarefa enquanto o JSON chega
+LeitorResposta leitor(recebida);
+Resposta entregue;      //resposta nova esperando o loop, protegida pela trava
+Resposta exibida;       //a que esta na tela (so o loop mexe nela)
 bool temRespostaNova = false;
 
 // ================= LCD =================
@@ -80,93 +83,28 @@ void lcdMostrar(const String &linha1, const String &linha2 = "") {
   }
 }
 
-//o LCD so tem letras sem acento: troca a, e, c com acento etc. pela letra simples
-//e descarta o que nao da para mostrar (emoji, simbolos)
-String paraAscii(const char *texto) {
-  //caracteres U+00C0 a U+00FF (bytes 0xC3 0x80 a 0xC3 0xBF em UTF-8)
-  static const char latin1[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPs"
-                               "aaaaaaaceeeeiiiidnooooo/ouuuuypy";
-  String saida;
-  const uint8_t *p = (const uint8_t *)texto;
-  while (*p) {
-    uint8_t c = *p;
-    if (c < 0x80) {
-      saida += (c == '\n' || c == '\r' || c == '\t') ? ' ' : (char)c;
-      p++;
-      continue;
-    }
-    int tamanho = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-    if (c == 0xC3 && p[1] >= 0x80 && p[1] <= 0xBF) {
-      saida += latin1[p[1] - 0x80];
-    } else if (c == 0xC2 && (p[1] == 0xBA || p[1] == 0xAA)) {
-      saida += p[1] == 0xBA ? 'o' : 'a'; //o e a ordinais
-    } else if (c == 0xC2 && p[1] == 0xB0) {
-      saida += (char)0xDF; //simbolo de grau na tabela do LCD
-    } else if (c == 0xE2 && p[1] == 0x80) {
-      if (p[2] == 0x98 || p[2] == 0x99) saida += '\'';
-      else if (p[2] == 0x9C || p[2] == 0x9D) saida += '"';
-      else if (p[2] == 0x93 || p[2] == 0x94) saida += '-';
-      else if (p[2] == 0xA6) saida += "...";
-    }
-    //avanca o caractere inteiro, sem passar do fim se o texto estiver cortado
-    for (int i = 0; i < tamanho && *p; i++) p++;
-  }
-  return saida;
-}
-
-//quebra o texto em linhas do tamanho da tela sem cortar palavras
-//(so corta palavra que sozinha nao cabe numa linha)
-std::vector<String> quebrarLinhas(const String &texto) {
-  std::vector<String> linhas;
-  String linha;
-  int i = 0;
-  int n = texto.length();
-  while (i < n && linhas.size() < MAX_LINHAS_RESPOSTA) {
-    while (i < n && texto[i] == ' ') i++;
-    int fim = i;
-    while (fim < n && texto[fim] != ' ') fim++;
-    String palavra = texto.substring(i, fim);
-    i = fim;
-    if (palavra.length() == 0) break;
-
-    while (palavra.length() > LCD_COLUNAS) {
-      if (linha.length() > 0) {
-        linhas.push_back(linha);
-        linha = "";
-      }
-      linhas.push_back(palavra.substring(0, LCD_COLUNAS));
-      palavra = palavra.substring(LCD_COLUNAS);
-    }
-    if (palavra.length() == 0) continue;
-
-    if (linha.length() == 0) {
-      linha = palavra;
-    } else if (linha.length() + 1 + palavra.length() <= LCD_COLUNAS) {
-      linha += ' ';
-      linha += palavra;
-    } else {
-      linhas.push_back(linha);
-      linha = palavra;
-    }
-  }
-  if (linha.length() > 0 && linhas.size() < MAX_LINHAS_RESPOSTA) linhas.push_back(linha);
-  return linhas;
-}
-
+//mostra a pagina que comeca em paginaInicio, quebrando por palavra, e guarda onde comeca a seguinte
+//(acentos e Markdown ja foram tirados pelo LeitorResposta, porque o LCD nao tem esses caracteres)
 void mostrarPagina() {
-  size_t primeira = paginaAtual * LCD_LINHAS;
-  String l1 = primeira < linhasResposta.size() ? linhasResposta[primeira] : "";
-  String l2 = primeira + 1 < linhasResposta.size() ? linhasResposta[primeira + 1] : "";
-  lcdMostrar(l1, l2);
+  size_t inicio = paginaInicio, seguinte;
+  for (int l = 0; l < LCD_LINHAS; l++) {
+    size_t tam = proximaLinha(exibida.texto, exibida.tamanho, inicio, LCD_COLUNAS, seguinte);
+    if (lcd) {
+      lcd->setCursor(0, l);
+      for (size_t i = 0; i < LCD_COLUNAS; i++) lcd->write(i < tam ? (uint8_t)exibida.texto[inicio + i] : ' ');
+    }
+    inicio = seguinte;
+  }
+  while (inicio < exibida.tamanho && exibida.texto[inicio] == ' ') inicio++;
+  proximaPagina = inicio < exibida.tamanho ? inicio : 0; //no fim volta para o comeco
 }
 
 //chamada no loop: troca para a resposta nova quando ela chega e passa as paginas da resposta longa
 void atualizarLcd() {
-  String nova;
   bool chegou = false;
   if (travaResposta && xSemaphoreTake(travaResposta, 0) == pdTRUE) {
     if (temRespostaNova) {
-      nova = respostaRecebida;
+      exibida = entregue;
       temRespostaNova = false;
       chegou = true;
     }
@@ -174,17 +112,19 @@ void atualizarLcd() {
   }
 
   if (chegou) {
-    linhasResposta = quebrarLinhas(nova);
-    if (linhasResposta.empty()) linhasResposta.push_back("(sem texto)");
-    paginaAtual = 0;
+    if (exibida.tamanho == 0) {
+      strcpy(exibida.texto, "(sem texto)");
+      exibida.tamanho = strlen(exibida.texto);
+    }
+    paginaInicio = 0;
     ultimaTrocaPagina = millis();
     mostrarPagina();
     return;
   }
 
-  size_t paginas = (linhasResposta.size() + LCD_LINHAS - 1) / LCD_LINHAS;
-  if (paginas > 1 && millis() - ultimaTrocaPagina >= TEMPO_PAGINA) {
-    paginaAtual = (paginaAtual + 1) % paginas; //no fim volta para o comeco
+  bool variasPaginas = paginaInicio != 0 || proximaPagina != 0;
+  if (variasPaginas && millis() - ultimaTrocaPagina >= TEMPO_PAGINA) {
+    paginaInicio = proximaPagina;
     ultimaTrocaPagina = millis();
     mostrarPagina();
   }
@@ -208,6 +148,7 @@ void tarefaRespostas(void *) {
       HTTPClient http;
       http.setConnectTimeout(TIMEOUT_HTTP);
       http.setTimeout(TIMEOUT_HTTP);
+      http.useHTTP10(true); //o servidor do camera.py responde em HTTP/1.0 (sem "chunked")
       http.begin(url);
       int codigo = http.GET();
 
@@ -220,20 +161,35 @@ void tarefaRespostas(void *) {
       }
 
       if (codigo == 200) {
-        JsonDocument doc;
-        DeserializationError erro = deserializeJson(doc, http.getString());
-        if (erro) {
-          Serial.printf("Resposta do servidor nao e JSON valido: %s\n", erro.c_str());
+        //le o JSON direto da conexao, um caractere por vez: so numero, data_hora e resposta
+        //(ate RESPOSTA_MAX_CHARS) sao guardados, a pergunta e descartada
+        leitor.reiniciar();
+        auto *stream = http.getStreamPtr();
+        int faltam = http.getSize(); //-1 se o servidor nao mandar Content-Length
+        unsigned long inicio = millis();
+        while (faltam != 0 && millis() - inicio < TIMEOUT_HTTP) {
+          int disponivel = stream->available();
+          if (disponivel <= 0) {
+            if (!stream->connected()) break;
+            vTaskDelay(1);
+            continue;
+          }
+          while (disponivel-- > 0 && faltam != 0) {
+            leitor.ler((char)stream->read());
+            if (faltam > 0) faltam--;
+          }
+        }
+
+        if (!leitor.completa()) {
+          Serial.println("Resposta do servidor incompleta ou sem os campos numero/resposta");
         } else {
-          long numero = doc["numero"] | -1L;
-          String chave = String(numero) + "|" + (doc["data_hora"] | "");
+          String chave = String(recebida.numero) + "|" + recebida.dataHora;
           if (chave != ultimaChave) {
             ultimaChave = chave;
-            const char *resposta = doc["resposta"] | "";
-            Serial.printf("Resposta %ld: %s\n", numero, resposta);
-            String texto = paraAscii(resposta);
+            Serial.printf("Resposta %ld%s: %s\n", recebida.numero,
+                          recebida.cortada ? " (cortada para caber na memoria)" : "", recebida.texto);
             xSemaphoreTake(travaResposta, portMAX_DELAY);
-            respostaRecebida = texto;
+            entregue = recebida;
             temRespostaNova = true;
             xSemaphoreGive(travaResposta);
           }

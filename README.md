@@ -22,6 +22,16 @@ Tanto o `src/main.cpp` (robô real) quanto o `src/main_wokwi.cpp` (simulador) s�
 
 Use o `pio device monitor`, que envia cada tecla assim que ela é apertada.
 
+## Respostas da câmera no LCD
+
+O `src/main.cpp` mostra na tela LCD 16x2 (I2C, SDA 19 / SCL 18) a resposta da IA que o `camera.py` do repositório [camera-eba](https://github.com/muriloorias/camera-eba) recebeu:
+
+1. No `include/rede.h`, preencha `RESPOSTAS_IP` com o IP do PC que roda o `camera.py` (veja o `include/rede.exemplo.h`). A porta é a 7050, igual ao `PORTA_RESPOSTAS` do `camera.py`. Libere essa porta no firewall do Windows.
+2. Uma tarefa separada (núcleo 0) lê `GET /resposta/ultima` a cada 2 s, sem travar o loop. Quando chega uma resposta nova (outro `numero` ou `data_hora`), ela aparece na tela.
+3. Resposta maior que a tela é mostrada em páginas de 2 linhas, com quebra por palavra, cada uma por 2,5 s. No fim volta ao começo, até chegar a próxima.
+
+Respostas longas não estouram a memória: o JSON é lido direto da conexão, a pergunta é descartada e a resposta é guardada em um buffer fixo de até 1.200 caracteres (o resto vira `...`). Acentos são trocados por letras sem acento e o Markdown (`**`, `#`) é removido, porque o LCD não tem esses caracteres. A conversão fica em `include/resposta_lcd.h`.
+
 ## Simulação no Wokwi
 
 ```bash
