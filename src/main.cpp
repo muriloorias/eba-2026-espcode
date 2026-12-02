@@ -5,7 +5,7 @@
 #include <ArduinoJson.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
-#include "resposta_lcd.h"
+#include "resposta_lcd.h" //leitura do JSON e quebra de linhas sem estourar a memoria
 //servos
 #define direito 13
 #define esquerdo 14
@@ -31,26 +31,18 @@
 #else
 #error "Crie include/rede.h copiando include/rede.exemplo.h e preencha com a sua rede"
 #endif
-
-//camera (repositorio camera-eba): o camera.py serve as respostas em
-//GET http://CAMERA_HOST:CAMERA_PORTA/resposta/ultima (PORTA_RESPOSTAS no camera.py)
-#ifndef CAMERA_HOST
-#warning "Defina CAMERA_HOST (IP do PC que roda o camera.py) em include/rede.h"
-#define CAMERA_HOST "192.168.0.100"
+#ifndef RESPOSTAS_IP
+#error "Adicione RESPOSTAS_IP e RESPOSTAS_PORTA no include/rede.h (veja include/rede.exemplo.h)"
 #endif
-#ifndef CAMERA_PORTA
-#define CAMERA_PORTA 7050
-#endif
-#define CAMERA_CAMINHO "/resposta/ultima"
-#define CAMERA_INTERVALO 1500  //de quanto em quanto tempo pergunta se ha resposta nova (ms)
-#define CAMERA_TIMEOUT 1500    //tempo maximo esperando a camera responder (ms)
 
-//tela LCD 16x2 com modulo I2C (PCF8574)
+//respostas da IA: o ESP32 pergunta ao PC de tempos em tempos e mostra a resposta nova no LCD
+#define RESPOSTAS_CAMINHO "/resposta/ultima" //devolve so a resposta mais recente
+#define INTERVALO_CONSULTA 2000 //intervalo entre as consultas ao servidor (ms)
+#define TIMEOUT_HTTP 3000       //tempo maximo esperando o servidor (ms)
 #define LCD_COLUNAS 16
 #define LCD_LINHAS 2
-#define LCD_TEMPO_INICIO 3000 //primeira tela da resposta fica parada esse tempo (ms)
-#define LCD_TEMPO_LINHA 1800  //depois a resposta sobe uma linha a cada LCD_TEMPO_LINHA (ms)
-#define LCD_TEMPO_FIM 4000    //no fim espera esse tempo e volta ao comeco da resposta (ms)
+#define TEMPO_PAGINA 2500 //resposta maior que a tela e mostrada em partes, cada uma por este tempo (ms)
+//respostas maiores que RESPOSTA_MAX_CHARS (include/resposta_lcd.h) sao cortadas com "..."
 
 //servos de rotacao continua: 90 = parado, 0 e 180 = velocidade maxima em sentidos opostos
 //como os servos ficam espelhados no chassi, um gira ao contrario do outro para andar reto
@@ -72,19 +64,190 @@ bool emMovimento = false;
 unsigned long inicioMovimento = 0;
 unsigned long duracaoMovimento = 0;
 
-//LCD e respostas da camera
+//LCD: o endereco I2C muda de modulo para modulo, entao e descoberto no setup
 LiquidCrystal_I2C *lcd = nullptr;
-//"recebida" e preenchida enquanto o JSON chega; so vira "exibida" se for uma resposta nova
-//(variaveis globais: os ~1,2 KB de cada uma nao ficam na pilha nem fragmentam a memoria)
-Resposta recebida;
-Resposta exibida;
+size_t paginaInicio = 0;  //posicao no texto da primeira linha mostrada
+size_t proximaPagina = 0; //posicao da pagina seguinte (0 = volta ao comeco)
+unsigned long ultimaTrocaPagina = 0;
+
+//a consulta ao servidor roda numa tarefa separada para nao travar o loop (e a parada dos servos)
+//as respostas ficam em buffers de tamanho fixo (sem String do JSON inteiro), para nao estourar a memoria
+SemaphoreHandle_t travaResposta;
+Resposta recebida;      //preenchida pela tarefa enquanto o JSON chega
 LeitorResposta leitor(recebida);
-bool temResposta = false;
-bool cameraOnline = false;
-unsigned long ultimaBusca = 0;
-size_t lcdInicio = 0;              //posicao no texto da linha de cima da tela
-unsigned long lcdUltimaTroca = 0;
-unsigned long lcdEspera = 0;        //tempo ate a proxima troca de tela (ms)
+Resposta entregue;      //resposta nova esperando o loop, protegida pela trava
+Resposta exibida;       //a que esta na tela (so o loop mexe nela)
+bool temRespostaNova = false;
+
+// ================= LCD =================
+
+//procura um modulo de LCD I2C (PCF8574: 0x20-0x27, PCF8574A: 0x38-0x3F); 0 = nao achou
+uint8_t acharLcd() {
+  for (uint8_t end = 0x20; end <= 0x3F; end++) {
+    if (end > 0x27 && end < 0x38) continue;
+    Wire.beginTransmission(end);
+    if (Wire.endTransmission() == 0) return end;
+  }
+  return 0;
+}
+
+void iniciarLcd() {
+  Wire.begin(lcdsda, lcdscl);
+  Wire.setTimeOut(20);
+  uint8_t endereco = acharLcd();
+  if (endereco == 0) {
+    Serial.println("LCD nao encontrado (SDA 19 / SCL 18), as respostas so vao aparecer no serial");
+    return;
+  }
+  lcd = new LiquidCrystal_I2C(endereco, LCD_COLUNAS, LCD_LINHAS);
+  lcd->init();
+  lcd->backlight();
+  Serial.printf("LCD encontrado no endereco 0x%02X\n", endereco);
+}
+
+//escreve as duas linhas completando com espacos (sem clear(), para a tela nao piscar)
+void lcdMostrar(const String &linha1, const String &linha2 = "") {
+  if (!lcd) return;
+  const String *linhas[LCD_LINHAS] = {&linha1, &linha2};
+  for (int l = 0; l < LCD_LINHAS; l++) {
+    String texto = linhas[l]->substring(0, LCD_COLUNAS);
+    while (texto.length() < LCD_COLUNAS) texto += ' ';
+    lcd->setCursor(0, l);
+    lcd->print(texto);
+  }
+}
+
+//mostra a pagina que comeca em paginaInicio, quebrando por palavra, e guarda onde comeca a seguinte
+//(acentos e Markdown ja foram tirados pelo LeitorResposta, porque o LCD nao tem esses caracteres)
+void mostrarPagina() {
+  size_t inicio = paginaInicio, seguinte;
+  for (int l = 0; l < LCD_LINHAS; l++) {
+    size_t tam = proximaLinha(exibida.texto, exibida.tamanho, inicio, LCD_COLUNAS, seguinte);
+    if (lcd) {
+      lcd->setCursor(0, l);
+      for (size_t i = 0; i < LCD_COLUNAS; i++) lcd->write(i < tam ? (uint8_t)exibida.texto[inicio + i] : ' ');
+    }
+    inicio = seguinte;
+  }
+  while (inicio < exibida.tamanho && exibida.texto[inicio] == ' ') inicio++;
+  proximaPagina = inicio < exibida.tamanho ? inicio : 0; //no fim volta para o comeco
+}
+
+//chamada no loop: troca para a resposta nova quando ela chega e passa as paginas da resposta longa
+void atualizarLcd() {
+  bool chegou = false;
+  if (travaResposta && xSemaphoreTake(travaResposta, 0) == pdTRUE) {
+    if (temRespostaNova) {
+      exibida = entregue;
+      temRespostaNova = false;
+      chegou = true;
+    }
+    xSemaphoreGive(travaResposta);
+  }
+
+  if (chegou) {
+    if (exibida.tamanho == 0) {
+      strcpy(exibida.texto, "(sem texto)");
+      exibida.tamanho = strlen(exibida.texto);
+    }
+    paginaInicio = 0;
+    ultimaTrocaPagina = millis();
+    mostrarPagina();
+    return;
+  }
+
+  bool variasPaginas = paginaInicio != 0 || proximaPagina != 0;
+  if (variasPaginas && millis() - ultimaTrocaPagina >= TEMPO_PAGINA) {
+    paginaInicio = proximaPagina;
+    ultimaTrocaPagina = millis();
+    mostrarPagina();
+  }
+}
+
+// ================= respostas da IA =================
+
+//tarefa que roda sozinha: consulta o servidor e avisa o loop quando chega uma resposta nova
+void tarefaRespostas(void *) {
+  String url = String("http://") + RESPOSTAS_IP + ":" + RESPOSTAS_PORTA + RESPOSTAS_CAMINHO;
+  Serial.print("Buscando respostas em ");
+  Serial.println(url);
+
+  //numero + data_hora identificam a resposta; a data evita confundir quando o servidor
+  //reinicia e a numeracao volta para 1
+  String ultimaChave;
+  int ultimoCodigo = 0;
+
+  for (;;) {
+    if (WiFi.status() == WL_CONNECTED) {
+      HTTPClient http;
+      http.setConnectTimeout(TIMEOUT_HTTP);
+      http.setTimeout(TIMEOUT_HTTP);
+      http.useHTTP10(true); //o servidor do camera.py responde em HTTP/1.0 (sem "chunked")
+      http.begin(url);
+      int codigo = http.GET();
+
+      //so avisa no serial quando o estado muda, para nao repetir a mesma mensagem a cada consulta
+      if (codigo != ultimoCodigo) {
+        if (codigo == 404) Serial.println("Servidor no ar, ainda sem respostas");
+        else if (codigo < 0) Serial.printf("Servidor de respostas inacessivel: %s\n", http.errorToString(codigo).c_str());
+        else if (codigo != 200) Serial.printf("Servidor de respostas devolveu HTTP %d\n", codigo);
+        ultimoCodigo = codigo;
+      }
+
+      if (codigo == 200) {
+        //le o JSON direto da conexao, um caractere por vez: so numero, data_hora e resposta
+        //(ate RESPOSTA_MAX_CHARS) sao guardados, a pergunta e descartada
+        leitor.reiniciar();
+        auto *stream = http.getStreamPtr();
+        int faltam = http.getSize(); //-1 se o servidor nao mandar Content-Length
+        unsigned long inicio = millis();
+        while (faltam != 0 && millis() - inicio < TIMEOUT_HTTP) {
+          int disponivel = stream->available();
+          if (disponivel <= 0) {
+            if (!stream->connected()) break;
+            vTaskDelay(1);
+            continue;
+          }
+          while (disponivel-- > 0 && faltam != 0) {
+            leitor.ler((char)stream->read());
+            if (faltam > 0) faltam--;
+          }
+        }
+
+        if (!leitor.completa()) {
+          Serial.println("Resposta do servidor incompleta ou sem os campos numero/resposta");
+        } else {
+          String chave = String(recebida.numero) + "|" + recebida.dataHora;
+          if (chave != ultimaChave) {
+            ultimaChave = chave;
+            Serial.printf("Resposta %ld%s: %s\n", recebida.numero,
+                          recebida.cortada ? " (cortada para caber na memoria)" : "", recebida.texto);
+            xSemaphoreTake(travaResposta, portMAX_DELAY);
+            entregue = recebida;
+            temRespostaNova = true;
+            xSemaphoreGive(travaResposta);
+          }
+        }
+      }
+      http.end();
+    }
+    vTaskDelay(pdMS_TO_TICKS(INTERVALO_CONSULTA));
+  }
+}
+
+void iniciarRespostas() {
+  if (strcmp(RESPOSTAS_IP, "IP_DO_PC") == 0) {
+    Serial.println("Configure RESPOSTAS_IP no include/rede.h com o IP do PC para receber as respostas");
+    lcdMostrar("Configure o IP", "em rede.h");
+    return;
+  }
+  travaResposta = xSemaphoreCreateMutex();
+  lcdMostrar("Aguardando", "resposta da IA");
+  //nucleo 0, junto com o WiFi; o loop do Arduino fica no nucleo 1
+  xTaskCreatePinnedToCore(tarefaRespostas, "respostas", 8192, nullptr, 1, nullptr, 0);
+}
+
+// ================= WiFi e movimento =================
 
 void conectarWifi() {
   Serial.print("Conectando ao WiFi ");
@@ -169,130 +332,6 @@ void direita(unsigned long duracao = DURACAO_PADRAO) {
   mover(VELOCIDADE, VELOCIDADE, duracao);
 }
 
-//---------------- tela LCD ----------------
-
-//procura o modulo I2C do LCD (0x27 e 0x3F sao os mais comuns) e configura a tela
-void iniciarLcd() {
-  Wire.begin(lcdsda, lcdscl);
-  const uint8_t enderecos[] = {0x27, 0x3F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
-                               0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E};
-  for (uint8_t endereco : enderecos) {
-    Wire.beginTransmission(endereco);
-    if (Wire.endTransmission() == 0) {
-      lcd = new LiquidCrystal_I2C(endereco, LCD_COLUNAS, LCD_LINHAS);
-      lcd->init();
-      lcd->backlight();
-      Serial.printf("LCD encontrado no endereco 0x%02X\n", endereco);
-      return;
-    }
-  }
-  Serial.println("LCD nao encontrado (SDA 19 / SCL 18): as respostas so aparecem no Serial");
-}
-
-//escreve uma linha inteira, completando com espacos (sem lcd->clear(), que pisca a tela)
-void lcdLinha(uint8_t linha, const char *texto, size_t tamanho) {
-  if (!lcd) return;
-  lcd->setCursor(0, linha);
-  for (size_t i = 0; i < LCD_COLUNAS; i++) lcd->write(i < tamanho ? (uint8_t)texto[i] : ' ');
-}
-
-void lcdMensagem(const char *linha1, const char *linha2) {
-  lcdLinha(0, linha1, strlen(linha1));
-  lcdLinha(1, linha2, strlen(linha2));
-}
-
-//mostra as duas linhas da resposta que comecam em "inicio" e diz onde comeca a seguinte
-size_t lcdMostrarResposta(size_t inicio, bool &acabou) {
-  size_t ini1 = inicio, seg1, ini2, seg2;
-  size_t tam1 = proximaLinha(exibida.texto, exibida.tamanho, ini1, LCD_COLUNAS, seg1);
-  ini2 = seg1;
-  size_t tam2 = proximaLinha(exibida.texto, exibida.tamanho, ini2, LCD_COLUNAS, seg2);
-  lcdLinha(0, exibida.texto + ini1, tam1);
-  lcdLinha(1, exibida.texto + ini2, tam2);
-  acabou = seg2 >= exibida.tamanho;
-  return seg1;
-}
-
-//chamada no loop: rola a resposta uma linha por vez e recomeca quando chega ao fim
-void atualizarLcd() {
-  if (!temResposta || millis() - lcdUltimaTroca < lcdEspera) return;
-  bool primeiraTela = lcdInicio == 0;
-  bool acabou;
-  size_t seguinte = lcdMostrarResposta(lcdInicio, acabou);
-  lcdUltimaTroca = millis();
-  if (acabou && primeiraTela) {
-    lcdEspera = UINT32_MAX; //cabe inteira na tela: fica parada ate chegar outra resposta
-  } else if (acabou) {
-    lcdInicio = 0;          //mostrou o fim: espera e volta ao comeco
-    lcdEspera = LCD_TEMPO_FIM;
-  } else {
-    lcdInicio = seguinte;   //sobe uma linha
-    lcdEspera = primeiraTela ? LCD_TEMPO_INICIO : LCD_TEMPO_LINHA;
-  }
-}
-
-//---------------- respostas da camera ----------------
-
-//le GET /resposta/ultima do camera.py direto da conexao (sem carregar o JSON inteiro)
-//e, se for uma resposta nova, mostra no LCD
-void buscarResposta() {
-  WiFiClient cliente;
-  HTTPClient http;
-  http.setConnectTimeout(CAMERA_TIMEOUT);
-  http.setTimeout(CAMERA_TIMEOUT);
-  http.useHTTP10(true); //o camera.py responde em HTTP/1.0, sem "chunked"
-  if (!http.begin(cliente, CAMERA_HOST, CAMERA_PORTA, CAMERA_CAMINHO)) return;
-
-  int status = http.GET();
-  bool online = status > 0;
-  if (online != cameraOnline) {
-    Serial.println(online ? "Camera conectada" : "Camera fora do ar (" CAMERA_HOST ")");
-    cameraOnline = online;
-    if (!temResposta) lcdMensagem("Eba 2026", online ? "Faca a pergunta" : "Sem camera");
-  }
-  if (status != HTTP_CODE_OK) { //404 = a camera ainda nao tem respostas
-    http.end();
-    return;
-  }
-
-  leitor.reiniciar();
-  auto *stream = http.getStreamPtr();
-  int faltam = http.getSize(); //-1 se a camera nao mandar Content-Length
-  unsigned long inicio = millis();
-  while (faltam != 0 && millis() - inicio < CAMERA_TIMEOUT * 2) {
-    int disponivel = stream->available();
-    if (disponivel <= 0) {
-      if (!stream->connected()) break;
-      delay(1);
-      continue;
-    }
-    while (disponivel-- > 0 && faltam != 0) {
-      leitor.ler((char)stream->read());
-      if (faltam > 0) faltam--;
-    }
-  }
-  http.end();
-
-  if (!leitor.completa() || (temResposta && recebida.mesmaQue(exibida))) return;
-
-  exibida = recebida;
-  temResposta = true;
-  lcdInicio = 0;
-  lcdEspera = 0; //mostra ja no proximo atualizarLcd()
-  Serial.printf("Resposta %ld da camera (%u caracteres%s):\n", exibida.numero,
-                (unsigned)exibida.tamanho, exibida.cortada ? ", cortada" : "");
-  Serial.println(exibida.texto);
-}
-
-//so procura respostas quando o robo esta parado e ninguem esta digitando,
-//para a espera da rede nao atrasar a parada dos servos
-void verificarCamera() {
-  if (!wifiConectado || emMovimento || Serial.available()) return;
-  if (millis() - ultimaBusca < CAMERA_INTERVALO) return;
-  buscarResposta();
-  ultimaBusca = millis();
-}
-
 //le o teclado pelo serial. so vale UMA letra por vez: w, a, s, d (move), x ou espaco (para)
 //qualquer outra coisa (varias letras de uma vez, numeros, texto colado) e descartada sem mover o robo
 //segurando a tecla, o teclado repete a letra sozinho e o robo continua andando
@@ -346,9 +385,9 @@ void setup() {
   pinMode(echoback, INPUT);
 
   iniciarLcd();
-  lcdMensagem("Eba 2026", "Conectando WiFi");
+  lcdMostrar("Conectando WiFi", WIFI_SSID);
   conectarWifi();
-  lcdMensagem("Eba 2026", wifiConectado ? "Procurando cam." : "Sem WiFi");
+  iniciarRespostas();
 
   Serial.println("Controle pelo teclado, uma letra por vez: W = frente, S = atras, A = esquerda, D = direita, X = parar");
   Serial.println("Segure a tecla para continuar andando; solte e o robo para sozinho. Mais de uma letra junta e ignorado");
@@ -358,6 +397,5 @@ void loop() {
   verificarWifi();
   verificarMovimento();
   lerTeclado();
-  verificarCamera();
   atualizarLcd();
 }

@@ -18,8 +18,8 @@
 
 // ---------- pinos (copiados de src/main.cpp) ----------
 //servos
-#define direito 15
-#define esquerdo 14
+#define direito 14
+#define esquerdo 15
 //tela lcd
 #define lcdsda 19
 #define lcdscl 18
@@ -199,7 +199,7 @@ void testeLcd() {
   Serial.println("OK: confira visualmente. Se a tela acende mas nao mostra texto, ajuste o contraste (potenciometro azul atras do modulo).");
 }
 
-void testeLed() {
+void testeLed() { 
   titulo("LED RGB");
 
   struct Cor { const char *nome; bool r, g, b; };
@@ -248,6 +248,12 @@ void testeServos() {
     servos(0, 0);
     delay(500);
   }
+
+  Serial.println("  final: os dois frente por 2 segundos");
+  lcdMostrar("Servos", "giro final 2s");
+  servos(-VEL_TESTE, VEL_TESTE);
+  delay(2000);
+  servos(0, 0);
 
   Serial.println("  parado (90) - as rodas devem ficar totalmente paradas");
   lcdMostrar("Servos", "parado");
@@ -367,6 +373,14 @@ void setup() {
   ledCor(0, 0, 0);
 
   desligarServos(); //so recebem pulso durante o teste dos servos
+
+  // ja tenta escrever na tela LCD I2C logo ao ligar
+  iniciarLcd();
+  if (lcdOk) {
+    lcdMostrar("Teste do robo", "Aguardando...");
+  } else {
+    Serial.println("LCD nao encontrado ao ligar (veja o teste 6 ou 3 para diagnosticar).");
+  }
 
   menu();
 }
