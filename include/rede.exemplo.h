@@ -16,3 +16,8 @@
 
 #define WIFI_TIMEOUT 15000   //tempo maximo tentando conectar (ms)
 #define WIFI_RECONEXAO 10000 //intervalo entre tentativas de reconexao (ms)
+
+//servidor das respostas da IA (o PC que roda o programa da IA)
+//nao use "localhost": no ESP32 isso e o proprio ESP32. Use o IP do PC na rede (ipconfig no Windows)
+#define RESPOSTAS_IP "IP_DO_PC"
+#define RESPOSTAS_PORTA 7050
