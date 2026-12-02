@@ -1,30 +1,13 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <ESP32Servo.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 #include <vector>
-//servos
-#define direito 13
-#define esquerdo 14
-//sensores de proximidade
-#define trigfront 32  
-#define echofront 35
-//atras
-#define trigback 25
-#define echoback 26
 //tela lcd
 #define lcdsda 19
 #define lcdscl 18
-//led rgb 
-#define red 21
-#define green 27
-#define blue 15
-//mpu 6050
-#define mpuscl 23
-#define mpusda 22
 //wifi: configuracoes ficam em include/rede.h (copie de include/rede.exemplo.h)
 #if __has_include("rede.h")
 #include "rede.h"
@@ -44,25 +27,8 @@
 #define TEMPO_PAGINA 2500 //resposta maior que a tela e mostrada em partes, cada uma por este tempo (ms)
 #define MAX_LINHAS_RESPOSTA 60 //respostas maiores que isso sao cortadas
 
-//servos de rotacao continua: 90 = parado, 0 e 180 = velocidade maxima em sentidos opostos
-//como os servos ficam espelhados no chassi, um gira ao contrario do outro para andar reto
-#define PARADO 90
-#define VELOCIDADE 90 //0 a 90
-
-//controle pelo teclado (WASD): cada letra move o robo por TEMPO_TECLA ms e ele para sozinho
-//segurando a tecla, a repeticao automatica do teclado renova o tempo e o robo continua andando
-#define TEMPO_TECLA 600 //cobre a pausa antes da repeticao automatica comecar (ms)
-#define DURACAO_PADRAO TEMPO_TECLA
-#define DURACAO_MAXIMA 5000 //nenhum movimento passa deste tempo (ms)
-
-Servo servoDireito;
-Servo servoEsquerdo;
-
 unsigned long ultimaTentativaWifi = 0;
 bool wifiConectado = false;
-bool emMovimento = false;
-unsigned long inicioMovimento = 0;
-unsigned long duracaoMovimento = 0;
 
 //LCD: o endereco I2C muda de modulo para modulo, entao e descoberto no setup
 LiquidCrystal_I2C *lcd = nullptr;
@@ -291,7 +257,7 @@ void iniciarRespostas() {
   xTaskCreatePinnedToCore(tarefaRespostas, "respostas", 8192, nullptr, 1, nullptr, 0);
 }
 
-// ================= WiFi e movimento =================
+// ================= WiFi =================
 
 void conectarWifi() {
   Serial.print("Conectando ao WiFi ");
@@ -316,7 +282,7 @@ void conectarWifi() {
   ultimaTentativaWifi = millis();
 }
 
-//reconecta sem travar o loop, para nao atrasar a parada dos movimentos
+//reconecta sem travar o loop, para nao atrasar a troca de paginas do LCD
 void verificarWifi() {
   bool conectado = WiFi.status() == WL_CONNECTED;
   if (conectado && !wifiConectado) {
@@ -335,111 +301,17 @@ void verificarWifi() {
   }
 }
 
-void parar() {
-  servoDireito.write(PARADO);
-  servoEsquerdo.write(PARADO);
-  emMovimento = false;
-}
-
-//liga os servos e marca quando o movimento deve acabar (no maximo DURACAO_MAXIMA)
-void mover(int velDireito, int velEsquerdo, unsigned long duracao) {
-  if (duracao == 0) return;
-  servoDireito.write(PARADO + velDireito);
-  servoEsquerdo.write(PARADO + velEsquerdo);
-  inicioMovimento = millis();
-  duracaoMovimento = min(duracao, (unsigned long)DURACAO_MAXIMA);
-  emMovimento = true;
-}
-
-//chamada no loop: para os servos quando o tempo do movimento acaba
-void verificarMovimento() {
-  if (emMovimento && millis() - inicioMovimento >= duracaoMovimento) {
-    parar();
-    Serial.println("movimento terminou");
-  }
-}
-
-void frente(unsigned long duracao = DURACAO_PADRAO) {
-  mover(-VELOCIDADE, VELOCIDADE, duracao);
-}
-
-void atras(unsigned long duracao = DURACAO_PADRAO) {
-  mover(VELOCIDADE, -VELOCIDADE, duracao);
-}
-
-//gira no proprio eixo: as duas rodas no mesmo sentido de rotacao
-void esquerda(unsigned long duracao = DURACAO_PADRAO) {
-  mover(-VELOCIDADE, -VELOCIDADE, duracao);
-}
-
-void direita(unsigned long duracao = DURACAO_PADRAO) {
-  mover(VELOCIDADE, VELOCIDADE, duracao);
-}
-
-//le o teclado pelo serial. so vale UMA letra por vez: w, a, s, d (move), x ou espaco (para)
-//qualquer outra coisa (varias letras de uma vez, numeros, texto colado) e descartada sem mover o robo
-//segurando a tecla, o teclado repete a letra sozinho e o robo continua andando
-void lerTeclado() {
-  if (!Serial.available()) return;
-  delay(5); //espera chegar tudo que foi enviado junto, para detectar mais de uma letra
-
-  int quantidade = 0;
-  char tecla = 0;
-  while (Serial.available()) {
-    char c = Serial.read();
-    if (c == '\r' || c == '\n') continue; //Enter nao conta
-    quantidade++;
-    tecla = tolower(c);
-  }
-  if (quantidade == 0) return;
-  if (quantidade > 1) {
-    Serial.println("entrada ignorada: envie uma letra por vez (w, a, s, d ou x)");
-    return;
-  }
-
-  //so avisa no serial quando muda de direcao, para nao encher a tela com a repeticao da tecla
-  static char ultimaTecla = 0;
-  bool novo = tecla != ultimaTecla || !emMovimento;
-  switch (tecla) {
-    case 'w': frente();   if (novo) Serial.println("frente");   break;
-    case 's': atras();    if (novo) Serial.println("atras");    break;
-    case 'a': esquerda(); if (novo) Serial.println("esquerda"); break;
-    case 'd': direita();  if (novo) Serial.println("direita");  break;
-    case 'x':
-    case ' ': parar();    Serial.println("parado");             break;
-    default:
-      Serial.println("comando invalido: use w, a, s, d ou x");
-      return;
-  }
-  ultimaTecla = tecla;
-}
-
 void setup() {
   Serial.begin(115200);
-
-  servoDireito.setPeriodHertz(50);
-  servoEsquerdo.setPeriodHertz(50);
-  servoDireito.attach(direito, 500, 2400);
-  servoEsquerdo.attach(esquerdo, 500, 2400);
-  parar();
-
-  pinMode(trigfront, OUTPUT);
-  pinMode(echofront, INPUT);
-  pinMode(trigback, OUTPUT);
-  pinMode(echoback, INPUT);
 
   iniciarLcd();
   lcdMostrar("Conectando WiFi", WIFI_SSID);
   conectarWifi();
   iniciarRespostas();
-
-  Serial.println("Controle pelo teclado, uma letra por vez: W = frente, S = atras, A = esquerda, D = direita, X = parar");
-  Serial.println("Segure a tecla para continuar andando; solte e o robo para sozinho. Mais de uma letra junta e ignorado");
 }
 
 void loop() {
   verificarWifi();
-  verificarMovimento();
-  lerTeclado();
   atualizarLcd();
+  delay(10);
 }
